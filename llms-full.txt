@@ -112,12 +112,12 @@ The header reads `Showing N of TOTAL tasks (page P):`. Each task shows `Comments
 | `url` value | What happens |
 |---|---|
 | `http://…` or `https://…` | Sent to BugHerd's "create from URL" endpoint. BugHerd downloads the file, so the URL must be public. |
-| Absolute local path (`/home/…/shot.png`) | The server reads the file and uploads it as multipart to `…/tasks/{task_id}/attachments/upload`. |
+| Absolute local path (`/home/…/shot.png`) | The server reads the file and sends its raw bytes to `…/tasks/{task_id}/attachments/upload?file_name=…`, with a content type taken from the extension. |
 | Anything else (`shots/a.png`, `./a.png`) | Error: `Attachment source must be an http(s) URL or an absolute file path`. The server's working directory isn't the agent's, so relative paths are refused. |
 
 `file_name` is the name shown on the ticket. A missing local file fails with Node's `ENOENT` error. BugHerd documents a limit of about 30 seconds per upload request; for a large file, host it and pass its URL.
 
-After attaching, the result line ends with the stored URL. A working attachment's URL is `https://files.bugherd.com/…`. A local upload that comes back as `null (id: …) — https://bugherd-attachments.s3.us-west-2.amazonaws.com/…/attachment` is broken: BugHerd stored the whole multipart request as the file, so it won't open. Delete it with `delete_attachment` and attach the file through the BugHerd web page instead. If it shows the local path instead, the server is running code from before local uploads were added: BugHerd stored the path as text and nobody can open the file. Restart the server, delete the broken attachment with `delete_attachment`, and attach again.
+After attaching, the result line ends with the stored URL. A local upload comes back as `https://bugherd-attachments.s3.us-west-2.amazonaws.com/…/<file_name>`. That URL is fine: files.bugherd.com serves the same file under the same path, and web-page uploads are listed there. A local upload that comes back as `null (id: …) — https://bugherd-attachments.s3.us-west-2.amazonaws.com/…/attachment` is broken: the server is running code from before the raw-bytes fix, and BugHerd stored the whole multipart request as the file. Restart the server, delete the broken attachment with `delete_attachment`, and attach again. If it shows the local path instead, the server is running code from before local uploads were added: BugHerd stored the path as text and nobody can open the file. Restart the server, delete the broken attachment with `delete_attachment`, and attach again.
 
 ### Downloading {#downloading}
 

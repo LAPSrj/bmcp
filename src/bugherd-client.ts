@@ -266,7 +266,8 @@ export class BugherdClient {
     };
     const init: RequestInit = { method, headers };
 
-    if (body instanceof FormData) {
+    if (body instanceof Blob) {
+      headers["Content-Type"] = body.type || "application/octet-stream";
       init.body = body;
     } else if (body) {
       headers["Content-Type"] = "application/json";
@@ -485,7 +486,7 @@ export class BugherdClient {
     return data.attachments;
   }
 
-  /** BugHerd stores a non-URL `url` as a dead link, so local paths go through the upload endpoint. */
+  /** A non-URL `url` becomes a dead link, so local files are uploaded as raw bytes: despite its spec, BugHerd stores a multipart body verbatim. */
   async addAttachment(
     taskId: number,
     fileName: string,
@@ -505,9 +506,12 @@ export class BugherdClient {
         `Attachment source must be an http(s) URL or an absolute file path, got "${source}".`
       );
     }
-    const form = new FormData();
-    form.append("file", new Blob([await readFile(source)]), fileName);
-    const data = await this.request<{ attachment: Attachment }>("POST", `${base}/upload`, form);
+    const file = new Blob([await readFile(source)], { type: Bun.file(source).type });
+    const data = await this.request<{ attachment: Attachment }>(
+      "POST",
+      `${base}/upload?file_name=${encodeURIComponent(fileName)}`,
+      file
+    );
     return data.attachment;
   }
 
