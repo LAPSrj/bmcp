@@ -29,7 +29,8 @@ const DEFAULT_MAX_RETRIES = 3;
 
 export interface BugherdConfig {
   apiKey: string;
-  projectId: string;
+  /** Unset for a client that only makes organization calls; forProject() picks one. */
+  projectId?: string;
   columnLabels?: {
     pending?: string;
     inProgress?: string;
@@ -153,6 +154,16 @@ export interface Attachment extends TaskAttachment {
   created_at: string;
 }
 
+export interface Organization {
+  id: number;
+  name: string;
+}
+
+export interface ProjectSummary {
+  id: number;
+  name: string;
+}
+
 export interface Project {
   id: number;
   name: string;
@@ -177,7 +188,7 @@ interface ListParams {
 
 export class BugherdClient {
   private authHeader: string;
-  public projectId: string;
+  public projectId: string | undefined;
   public columnLabels: { pending?: string; inProgress?: string; done?: string };
   private semaphore: Semaphore;
   private maxRetryDelayMs: number;
@@ -193,6 +204,18 @@ export class BugherdClient {
     this.maxRetryDelayMs = config.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
     this.maxRetries = config.maxRetries ?? DEFAULT_MAX_RETRIES;
     this.defaultAuthor = config.defaultAuthor ?? {};
+  }
+
+  /** The same client for another project, sharing the concurrency limit and retry settings. */
+  forProject(projectId: string): BugherdClient {
+    const scoped = Object.create(this) as BugherdClient;
+    scoped.projectId = projectId;
+    return scoped;
+  }
+
+  private get pid(): string {
+    if (!this.projectId) throw new Error("No BugHerd project chosen for this call.");
+    return this.projectId;
   }
 
   /**
@@ -350,12 +373,37 @@ export class BugherdClient {
     return normalized;
   }
 
+  // ── Organization ──────────────────────────────────────────
+
+  async getOrganization(): Promise<Organization> {
+    const data = await this.request<{ organization: Organization }>("GET", `/api_v2/organization.json`);
+    return data.organization;
+  }
+
   // ── Projects ──────────────────────────────────────────────
+
+  /** Every project in the organization, archived ones included; BugHerd pages them 100 at a time. */
+  async listProjects(): Promise<ProjectSummary[]> {
+    return this.allPages("/api_v2/projects.json");
+  }
+
+  async listActiveProjects(): Promise<ProjectSummary[]> {
+    return this.allPages("/api_v2/projects/active.json");
+  }
+
+  private async allPages(path: string): Promise<ProjectSummary[]> {
+    const out: ProjectSummary[] = [];
+    for (let page = 1; ; page++) {
+      const data = await this.request<{ projects: ProjectSummary[] }>("GET", `${path}?page=${page}`);
+      out.push(...data.projects.map((p) => ({ id: p.id, name: p.name })));
+      if (data.projects.length < 100) return out;
+    }
+  }
 
   async getProject(): Promise<Project> {
     const data = await this.request<{ project: Project }>(
       "GET",
-      `/api_v2/projects/${this.projectId}.json`
+      `/api_v2/projects/${this.pid}.json`
     );
     return data.project;
   }
@@ -365,7 +413,7 @@ export class BugherdClient {
   async listColumns(): Promise<Column[]> {
     const data = await this.request<{ columns: Column[] }>(
       "GET",
-      `/api_v2/projects/${this.projectId}/columns.json`
+      `/api_v2/projects/${this.pid}/columns.json`
     );
     return data.columns;
   }
@@ -382,7 +430,7 @@ export class BugherdClient {
     const query = qs.toString() ? `?${qs.toString()}` : "";
     const data = await this.request<{ tasks: Task[]; meta: { count: number } }>(
       "GET",
-      `/api_v2/projects/${this.projectId}/tasks.json${query}`
+      `/api_v2/projects/${this.pid}/tasks.json${query}`
     );
     return { tasks: data.tasks.map((t) => this.normalizeTask(t)), count: data.meta.count };
   }
@@ -390,7 +438,7 @@ export class BugherdClient {
   async getTask(taskId: number): Promise<Task> {
     const data = await this.request<{ task: Task }>(
       "GET",
-      `/api_v2/projects/${this.projectId}/tasks/${taskId}.json`
+      `/api_v2/projects/${this.pid}/tasks/${taskId}.json`
     );
     return this.normalizeTask(data.task);
   }
@@ -398,7 +446,7 @@ export class BugherdClient {
   async getTaskByLocalId(localTaskId: number): Promise<Task> {
     const data = await this.request<{ task: Task }>(
       "GET",
-      `/api_v2/projects/${this.projectId}/local_tasks/${localTaskId}.json`
+      `/api_v2/projects/${this.pid}/local_tasks/${localTaskId}.json`
     );
     return this.normalizeTask(data.task);
   }
@@ -415,7 +463,7 @@ export class BugherdClient {
   }): Promise<Task> {
     const data = await this.request<{ task: Task }>(
       "POST",
-      `/api_v2/projects/${this.projectId}/tasks.json`,
+      `/api_v2/projects/${this.pid}/tasks.json`,
       { task }
     );
     return this.normalizeTask(data.task);
@@ -438,7 +486,7 @@ export class BugherdClient {
   ): Promise<Task> {
     const data = await this.request<{ task: Task }>(
       "PUT",
-      `/api_v2/projects/${this.projectId}/tasks/${taskId}.json`,
+      `/api_v2/projects/${this.pid}/tasks/${taskId}.json`,
       { task: updates }
     );
     return this.normalizeTask(data.task);
@@ -449,7 +497,7 @@ export class BugherdClient {
   async listComments(taskId: number): Promise<Comment[]> {
     const data = await this.request<{ comments: Comment[] }>(
       "GET",
-      `/api_v2/projects/${this.projectId}/tasks/${taskId}/comments.json`
+      `/api_v2/projects/${this.pid}/tasks/${taskId}/comments.json`
     );
     return data.comments;
   }
@@ -470,7 +518,7 @@ export class BugherdClient {
     if (options?.is_private !== undefined) comment.is_private = options.is_private;
     const data = await this.request<{ comment: Comment }>(
       "POST",
-      `/api_v2/projects/${this.projectId}/tasks/${taskId}/comments.json`,
+      `/api_v2/projects/${this.pid}/tasks/${taskId}/comments.json`,
       { comment }
     );
     return data.comment;
@@ -481,7 +529,7 @@ export class BugherdClient {
   async listAttachments(taskId: number): Promise<Attachment[]> {
     const data = await this.request<{ attachments: Attachment[] }>(
       "GET",
-      `/api_v2/projects/${this.projectId}/tasks/${taskId}/attachments.json`
+      `/api_v2/projects/${this.pid}/tasks/${taskId}/attachments.json`
     );
     return data.attachments;
   }
@@ -492,7 +540,7 @@ export class BugherdClient {
     fileName: string,
     source: string
   ): Promise<Attachment> {
-    const base = `/api_v2/projects/${this.projectId}/tasks/${taskId}/attachments`;
+    const base = `/api_v2/projects/${this.pid}/tasks/${taskId}/attachments`;
     if (/^https?:\/\//i.test(source)) {
       const data = await this.request<{ attachment: Attachment }>(
         "POST",
@@ -573,7 +621,7 @@ export class BugherdClient {
   async deleteAttachment(taskId: number, attachmentId: number): Promise<void> {
     await this.request<void>(
       "DELETE",
-      `/api_v2/projects/${this.projectId}/tasks/${taskId}/attachments/${attachmentId}.json`
+      `/api_v2/projects/${this.pid}/tasks/${taskId}/attachments/${attachmentId}.json`
     );
   }
 

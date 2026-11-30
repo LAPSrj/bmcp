@@ -1,13 +1,15 @@
 # bmcp
 
-A Model Context Protocol server (`bmcp`, registered as `bugherd`) and CLI (`bugherd`) for one BugHerd project: list, read, create, update and move tasks, read and post comments, and list, download, add and delete attachments. It wraps the BugHerd API v2 (https://docs.bugherd.com/api).
+A Model Context Protocol server (bmcp, registered as `bugherd`) and CLI (bins `bugherd-mcp` and `bugherd`, both `dist/index.js`) for BugHerd projects: list, read, create, update and move tasks, read and post comments, and list, download, add and delete attachments. It wraps the BugHerd API v2 (https://docs.bugherd.com/api).
 
 This file is the manual for agents that call the server's tools or the CLI. If you're changing the server itself, read the source; this file describes the tool contract, with pointers to the code behind each behavior (§ Source pointers).
 
 ## TL;DR {#tldr}
 
-- The server is bound to one project, set by `BUGHERD_PROJECT_ID` or `~/.config/bugherd-mcp/project-id`. No tool takes a project ID.
-- Tasks have two IDs. `#67` on the board is the `local_task_id`; `30000001` is the global `task_id`. Only `get_task` accepts the local number. Every other tool takes the global `task_id`, which `get_task` and `list_tasks` print as `(id: …)`.
+- When the tools have a `project` parameter, the server isn't tied to a project: every project tool requires `project` (the ID or the exact name), and there's no default. Name the project the request is about, and ask the user when it isn't clear. Each result then starts with `Project: <name> (id: N)` (§ Projects). When `BUGHERD_PROJECT_ID` pins the project, no tool takes `project`. `whoami` shows which case you're in.
+- When the tools have an `account` parameter, the user has several BugHerd accounts (profiles). It's required on every call: pick the one the request is about, or ask the user. Each result then starts with `Account: <name>` (§ Configuration).
+- Until the key and project are set, every tool answers with the setup commands. Pass them to the user, and never ask for the key in the chat.
+- Tasks have two IDs. `#67` on the board is the local number; `30000001` is the global ID, which `get_task` and `list_tasks` print as `(id: …)`. Every tool's `task_id` takes either: the number `30000001`, or the string `"#67"` (§ Task IDs).
 - `list_tasks`' `status` filter is BugHerd's lifecycle state, not the column. Some columns return 0 tasks through it (§ Columns and status).
 - `add_attachment` takes a public http(s) URL, which BugHerd downloads, or an absolute local file path, which the server uploads. A relative path is an error.
 - `get_attachment` always writes the file to disk and returns the path. Read that path to see the file.
@@ -19,10 +21,12 @@ This file is the manual for agents that call the server's tools or the CLI. If y
 
 | Tool | Purpose | Notes |
 |---|---|---|
+| `whoami` | Organization, the pinned project or "none pinned", and who comments post as | Use it to check the setup |
+| `list_projects` | Active projects with their IDs; `archived: true` lists all | Names and IDs for `project` |
 | `get_project` | Project name, URL, columns, members, guests, configured column labels | |
 | `list_columns` | Columns with their IDs and task counts | |
 | `list_tasks` | Up to 100 tasks per page, each with its comment count | (contract) § Columns and status, § Rate limits |
-| `get_task` | One task in full, by `task_id` or `local_task_id` | The only tool that takes the board number |
+| `get_task` | One task in full, by `task_id` or `local_task_id` | |
 | `create_task` | New task | Omit `status` to create it in feedback/triage |
 | `update_task` | Change description, priority, assignees, tags, external ID, site or page path | |
 | `move_task` | Move a task to a column | Accepts column names and the configured shorthands |
@@ -37,16 +41,27 @@ This file is the manual for agents that call the server's tools or the CLI. If y
 
 Every tool returns plain text (§ Reading the output). An error comes back as the tool's error text, such as `BugHerd API POST /api_v2/… → 422: {…}`.
 
+## Projects {#projects}
+
+Every tool except `whoami`, `list_projects`, `list_members` and `list_guests` acts on one project.
+
+| Server `env` block | `project` parameter |
+|---|---|
+| `BUGHERD_PROJECT_ID` or `BUGHERD_PROJECT_ID_FILE` set | Absent. Every call uses that project, and results have no `Project:` line. |
+| Neither set | Required on every project tool, with no default. |
+
+`project` takes the ID (`12345` or `"12345"`) or the name, matched without case. An active project wins over an archived one with the same name, and a name shared by two projects fails with both IDs. A name that matches nothing fails with the list of active projects (`list_projects({ archived: true })` shows the archived ones, which work too). The project list is cached for 10 minutes and fetched again on a miss.
+
 ## Task IDs {#task-ids}
 
-| arg | Where it's accepted | Example |
+| `task_id` value | Means | Cost |
 |---|---|---|
-| `local_task_id` | `get_task` only | `67` for `#67` on the board |
-| `task_id` | Every tool that acts on a task | `30000001` |
+| `30000001` (number) or `"30000001"` | The global ID | None |
+| `"#67"` | Board ticket `#67` | One extra request to look up its global ID |
 
-`get_task` needs one of the two. With both, `local_task_id` is used. To act on board ticket `#67`, call `get_task({ local_task_id: 67 })` and pass its `id` to the other tools.
+Every tool that acts on a task takes `task_id` in either form, so `list_comments({ task_id: "#67" })` works directly. `get_task` also takes `local_task_id: 67`; with both, `local_task_id` is used. Any other string is refused.
 
-The CLI takes either form wherever a task ID goes: `#67` for the board number, or `30000001`. Quote `"#67"` in the shell.
+The CLI takes the same forms. Quote `"#67"` in the shell.
 
 ## Columns and status {#status}
 
@@ -175,33 +190,45 @@ Each value comes from the first source that has it: the environment variable, th
 | Value | Env | Default file | Required |
 |---|---|---|---|
 | API key | `BUGHERD_API_KEY` | `~/.config/bugherd-mcp/api-key` | yes |
-| Project ID | `BUGHERD_PROJECT_ID` | `~/.config/bugherd-mcp/project-id` | yes |
+| Pinned project ID | `BUGHERD_PROJECT_ID` | none: env or `BUGHERD_PROJECT_ID_FILE` only | no (§ Projects) |
 | Default comment author's user ID | `BUGHERD_USER_ID` | `~/.config/bugherd-mcp/user-id` | no |
 | Default comment author's email | `BUGHERD_USER_EMAIL` | `~/.config/bugherd-mcp/user-email` | no |
 
-Column shorthands come from `BUGHERD_COLUMN_PENDING`, `BUGHERD_COLUMN_IN_PROGRESS` and `BUGHERD_COLUMN_DONE` (environment only). To work on another project from the CLI, set `BUGHERD_PROJECT_ID` for that command: `env BUGHERD_PROJECT_ID=67890 bugherd tasks`.
+A `project-id` file in the config folder isn't read. Column shorthands come from `BUGHERD_COLUMN_PENDING`, `BUGHERD_COLUMN_IN_PROGRESS` and `BUGHERD_COLUMN_DONE` (environment only).
+
+`BUGHERD_CONFIG_DIR` moves the folder. Several accounts are profiles: `api-key-<name>`, `user-id-<name>` and `user-email-<name>` in the same folder, and the files without a suffix are the profile `default`. With two or more profiles and nothing set in the server's `env` block, every tool requires `account`. `BUGHERD_PROFILE`, or any of the variables in the table above (or their `_FILE` variants), ties the server to one profile, and then no tool takes `account`. Adding or removing a profile file changes the tools without a restart. The CLI uses `BUGHERD_PROFILE`, or `default`.
 
 ## CLI {#cli}
 
-`bugherd <command> [args] [flags]` uses the same configuration as the server. `bugherd --help` lists the commands.
+`dist/index.js` with arguments is the CLI (bins `bugherd-mcp` and `bugherd`; without a linked bin, run `bun /path/to/bmcp/dist/index.js`). Every MCP tool is a subcommand with the same parameters and output, and the same configuration and `--account` rules as the server.
 
-| Command | Tool it matches |
+```
+bugherd-mcp <tool> [args] [--param value]
+bugherd-mcp tools                  # every tool, one per line
+bugherd-mcp help add_comment       # a tool's parameters and bare arguments
+```
+
+| Tool | Bare arguments, in order |
 |---|---|
-| `project`, `columns` | `get_project`, `list_columns` |
-| `tasks [--status --priority --tag --assigned-to --external-id --updated-since --created-since --page]` | `list_tasks` |
-| `task <id>` | `get_task` |
-| `create <description> [--priority --status --assign-email --assign-id --requester --tags=a,b --external-id]` | `create_task` |
-| `update <id> [--description --priority --assign-email --assign-id --unassign --tags=a,b --external-id --site --url]` | `update_task` |
-| `move <id> <column>` | `move_task` |
-| `comments <id>`, `comment <id> <text> [--private] [--user-id \| --email]` | `list_comments`, `add_comment` |
-| `attachments <id>` | `list_attachments` |
-| `download <id> [--attachment-id \| --file-name \| --screenshot] [--save-to]` | `get_attachment` |
-| `attach <id> <file-name> <url-or-path>` | `add_attachment`; a relative path is resolved against the current directory |
-| `detach <id> <attachment-id>` | `delete_attachment` |
-| `members`, `guests` | `list_members`, `list_guests` |
+| `get_task`, `update_task`, `list_comments`, `list_attachments`, `get_attachment` | `<task_id>` |
+| `create_task` | `<description>` |
+| `move_task` | `<task_id> <column>` |
+| `add_comment` | `<task_id> <text>` |
+| `add_attachment` | `<task_id> <file_name> <url>`; a relative path is resolved against the current directory |
+| `delete_attachment` | `<task_id> <attachment_id>` |
 
-- Flags take `--flag=value` or `--flag value`. `--private`, `--screenshot` and `--unassign` take no value. A flag that needs a value and gets none exits with `--name needs a value`.
-- The exit code is 0 on success, 1 on an error, and 2 when the help text is printed (`--help`, no command, or an unknown one).
+Without `BUGHERD_PROJECT_ID` in the environment, every project tool needs `--project` (ID or exact name), the same as the MCP `project` parameter:
+
+```
+bugherd-mcp list_projects
+bugherd-mcp add_comment "#67" "I've fixed it, can you check it now?" --project 12345 --is_private
+bugherd-mcp get_attachment "#67" --project "Northwind site" --screenshot --save_to ~/Desktop/bug.jpg
+env BUGHERD_PROJECT_ID=12345 bugherd-mcp update_task "#67" --assigned_to_id null
+```
+
+- Parameters take `--name value` or `--name=value`, and `--kebab-case` names the same parameter as `--snake_case`. Booleans take `--flag` or `--no-flag`. Arrays take a repeated flag or a comma-separated list. `null` clears a nullable parameter.
+- Each bare argument fills one parameter, so quote text with spaces. An extra bare argument, an unknown flag or a task that isn't a number or `#number` exits 1 before any request.
+- The exit code is 0 on success and 1 on an error. `tools` and `help` exit 0 and work without credentials.
 
 ## Recipes {#recipes}
 
@@ -244,7 +271,11 @@ list_tasks({ status: "Ready for Review" })  → Comments: 0
 
 **A comment posted as anonymous.** No default author is configured and the call had no `user_id` or `email`. Find the ID with `list_members`, then set `BUGHERD_USER_ID` or pass `user_id`.
 
-**`No BugHerd API key found` or `No BugHerd project ID found`, and the server exits.** None of the three sources has the value (§ Configuration).
+**`No BugHerd project with the ID or name "…"`.** The `project` value matches no project. Pick one from the active projects the error lists, or from `list_projects({ archived: true })`.
+
+**`BugHerd isn't set up: no API key found`.** None of the three sources has the key (§ Configuration). The message lists the commands that fix it: give them to the user to run in their own terminal. The server reads the files on every call, so the next call works once they're written. The CLI prints the same message and exits 1.
+
+**`Pass account, one of: …`.** Several profiles exist, so the call needs `account`.
 
 **`rate limited and retry delay (…) exceeds maximum`.** Too many requests in the last minute, usually from full `list_tasks` pages (§ Rate limits). Wait and call again.
 
@@ -256,7 +287,8 @@ list_tasks({ status: "Ready for Review" })  → Comments: 0
 
 ## Source pointers {#source}
 
-- `src/index.ts`: MCP tool names, parameter schemas and descriptions, the text each tool returns.
-- `src/cli.ts`: CLI commands, flag parsing and the help text.
-- `src/shared.ts`: configuration lookup, column shorthands, comment counts, output formatting, `saveFile`.
+- `src/index.ts`: MCP tool names, parameter schemas and descriptions, the text each tool returns, the `account` parameter and the config-folder watch.
+- `src/cli.ts`: the CLI dispatcher over the tool registry: argument parsing, bare arguments, `tools` and `help`.
+- `src/profiles.ts`: profiles, configuration lookup, the setup message.
+- `src/shared.ts`: `resolveConfig`/`createClient`, column shorthands, comment counts, output formatting, `saveFile`.
 - `src/bugherd-client.ts`: API requests, the concurrency limit and 429 retries, task normalization (priority names, attachment `name`/`file_name`), attachment upload and download, the allowed file hosts.

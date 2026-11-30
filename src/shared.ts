@@ -2,94 +2,60 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import { BugherdClient } from "./bugherd-client.js";
-import type { Task, Comment, Column, TaskAttachment } from "./bugherd-client.js";
+import type { Task, Comment, Column, TaskAttachment, Organization, Project, ProjectSummary } from "./bugherd-client.js";
+import { DEFAULT_PROFILE, SetupError, resolveCredentials, type Credentials, type Env } from "./profiles.js";
 
-// ── Config: env first, then on-disk credential files ────────
+// ── Config: env, then *_FILE, then the profile's file ───────
 
-const CREDENTIALS_DIR = path.join(os.homedir(), ".config", "bugherd-mcp");
-const API_KEY_FILE = path.join(CREDENTIALS_DIR, "api-key");
-const PROJECT_ID_FILE = path.join(CREDENTIALS_DIR, "project-id");
-const USER_ID_FILE = path.join(CREDENTIALS_DIR, "user-id");
-const USER_EMAIL_FILE = path.join(CREDENTIALS_DIR, "user-email");
+const numEnv = (v: string | undefined) => (v ? Number(v) : undefined);
 
-function readTrimmed(file: string): string | undefined {
+export interface Config extends Credentials {
+  maxConcurrency?: number;
+  maxRetryDelayMs?: number;
+  maxRetries?: number;
+}
+
+/** Throws SetupError when the profile's key or project ID is missing. */
+export function loadConfig(env: Env, profile: string): Config {
+  return {
+    ...resolveCredentials(env, profile),
+    maxConcurrency: numEnv(env.BUGHERD_MAX_CONCURRENT_REQUESTS),
+    maxRetryDelayMs: numEnv(env.BUGHERD_MAX_RETRY_DELAY_MS),
+    maxRetries: numEnv(env.BUGHERD_MAX_RETRIES),
+  };
+}
+
+/**
+ * For scripts: the BUGHERD_PROFILE profile and the BUGHERD_PROJECT_ID project,
+ * exiting with the fix when either is missing.
+ */
+export function resolveConfig(env: Env = process.env): Config & { projectId: string } {
   try {
-    const v = fs.readFileSync(file, "utf8").trim();
-    return v || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-export function resolveOptional(
-  envVar: string,
-  fileVar: string,
-  defaultFile: string,
-): string | undefined {
-  return process.env[envVar] || readTrimmed(process.env[fileVar] || defaultFile);
-}
-
-export function resolveRequired(
-  envVar: string,
-  fileVar: string,
-  defaultFile: string,
-  label: string,
-): string {
-  const value = resolveOptional(envVar, fileVar, defaultFile);
-  if (value) return value;
-  const file = process.env[fileVar] || defaultFile;
-  console.error(
-    `No BugHerd ${label} found: set ${envVar}, or write it to ${file} (mode 0600).`,
-  );
-  process.exit(1);
-}
-
-export function resolveConfig() {
-  const apiKey = resolveRequired(
-    "BUGHERD_API_KEY",
-    "BUGHERD_API_KEY_FILE",
-    API_KEY_FILE,
-    "API key",
-  );
-  const projectId = resolveRequired(
-    "BUGHERD_PROJECT_ID",
-    "BUGHERD_PROJECT_ID_FILE",
-    PROJECT_ID_FILE,
-    "project ID",
-  );
-
-  const maxConcurrency = process.env.BUGHERD_MAX_CONCURRENT_REQUESTS
-    ? Number(process.env.BUGHERD_MAX_CONCURRENT_REQUESTS)
-    : undefined;
-  const maxRetryDelayMs = process.env.BUGHERD_MAX_RETRY_DELAY_MS
-    ? Number(process.env.BUGHERD_MAX_RETRY_DELAY_MS)
-    : undefined;
-  const maxRetries = process.env.BUGHERD_MAX_RETRIES
-    ? Number(process.env.BUGHERD_MAX_RETRIES)
-    : undefined;
-
-  // Default comment author. The API key belongs to the account, not a person,
-  // so comments without user_id or email are posted anonymously.
-  const rawUserId = resolveOptional("BUGHERD_USER_ID", "BUGHERD_USER_ID_FILE", USER_ID_FILE);
-  const userId = rawUserId ? Number(rawUserId) : undefined;
-  if (rawUserId && !Number.isInteger(userId)) {
-    console.error(`BUGHERD_USER_ID must be a numeric BugHerd user ID, got "${rawUserId}".`);
+    const config = loadConfig(env, env.BUGHERD_PROFILE?.trim() || DEFAULT_PROFILE);
+    if (!config.projectId) {
+      throw new SetupError("No BugHerd project: set BUGHERD_PROJECT_ID (or BUGHERD_PROJECT_ID_FILE) to the project's ID.");
+    }
+    return { ...config, projectId: config.projectId };
+  } catch (e) {
+    if (!(e instanceof SetupError)) throw e;
+    console.error(e.message);
     process.exit(1);
   }
-  const userEmail = resolveOptional("BUGHERD_USER_EMAIL", "BUGHERD_USER_EMAIL_FILE", USER_EMAIL_FILE);
-
-  return { apiKey, projectId, maxConcurrency, maxRetryDelayMs, maxRetries, userId, userEmail };
 }
 
-export function createClient(config: ReturnType<typeof resolveConfig>): BugherdClient {
+export function columnLabels(env: Env): ColumnLabels {
+  return {
+    pending: env.BUGHERD_COLUMN_PENDING || undefined,
+    inProgress: env.BUGHERD_COLUMN_IN_PROGRESS || undefined,
+    done: env.BUGHERD_COLUMN_DONE || undefined,
+  };
+}
+
+export function createClient(config: Config, env: Env = process.env): BugherdClient {
   return new BugherdClient({
     apiKey: config.apiKey,
     projectId: config.projectId,
-    columnLabels: {
-      pending: process.env.BUGHERD_COLUMN_PENDING || undefined,
-      inProgress: process.env.BUGHERD_COLUMN_IN_PROGRESS || undefined,
-      done: process.env.BUGHERD_COLUMN_DONE || undefined,
-    },
+    columnLabels: columnLabels(env),
     maxConcurrency: config.maxConcurrency,
     maxRetryDelayMs: config.maxRetryDelayMs,
     maxRetries: config.maxRetries,
@@ -99,7 +65,9 @@ export function createClient(config: ReturnType<typeof resolveConfig>): BugherdC
 
 // ── Label resolution ────────────────────────────────────────
 
-export function resolveStatus(client: BugherdClient, input: string): string {
+type ColumnLabels = BugherdClient["columnLabels"];
+
+export function resolveStatus(client: { columnLabels: ColumnLabels }, input: string): string {
   const lower = input.toLowerCase();
   const labels = client.columnLabels;
   if (labels.pending && (lower === "pending" || lower === labels.pending.toLowerCase())) {
@@ -114,7 +82,7 @@ export function resolveStatus(client: BugherdClient, input: string): string {
   return input;
 }
 
-export function labelHint(client: BugherdClient): string {
+export function labelHint(client: { columnLabels: ColumnLabels }): string {
   const labels = client.columnLabels;
   const parts: string[] = [];
   if (labels.pending) parts.push(`"pending" → "${labels.pending}"`);
@@ -122,6 +90,49 @@ export function labelHint(client: BugherdClient): string {
   if (labels.done) parts.push(`"done" → "${labels.done}"`);
   if (!parts.length) return "";
   return ` Configured shorthand labels: ${parts.join(", ")}.`;
+}
+
+// ── Project references ──────────────────────────────────────
+
+/**
+ * A project ID, or a name matched without case. Active projects win over
+ * archived ones with the same name. An error lists the active projects.
+ */
+export function findProject(ref: string | number, all: ProjectSummary[], active: ProjectSummary[]): ProjectSummary {
+  const text = String(ref).trim();
+  if (/^\d+$/.test(text)) {
+    const byId = all.find((p) => p.id === Number(text));
+    if (byId) return byId;
+  }
+  const norm = text.toLowerCase();
+  const named = (list: ProjectSummary[]) => list.filter((p) => p.name.trim().toLowerCase() === norm);
+  const matches = named(active).length ? named(active) : named(all);
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1) {
+    throw new Error(`"${text}" names ${matches.length} projects: ${matches.map(formatProjectRef).join(", ")}. Pass the ID.`);
+  }
+  const archived = all.length - active.length;
+  throw new Error(
+    `No BugHerd project with the ID or name "${text}". Active projects:\n` +
+      active.map((p) => `  ${formatProjectRef(p)}`).join("\n") +
+      (archived > 0 ? `\n${archived} archived projects aren't listed; list_projects with archived shows them, and their ID or name works too.` : ""),
+  );
+}
+
+export const formatProjectRef = (p: ProjectSummary) => `${p.name} (id: ${p.id})`;
+
+// ── Task references ─────────────────────────────────────────
+
+/** A global task ID, or "#67" for the board's local number, which costs one lookup. */
+export async function resolveTaskId(
+  client: Pick<BugherdClient, "getTaskByLocalId">,
+  ref: number | string,
+): Promise<number> {
+  if (typeof ref === "number") return ref;
+  const m = /^\s*(#)?(\d+)\s*$/.exec(ref);
+  if (!m) throw new Error(`"${ref}" isn't a task ID. Pass the global ID (30000001) or "#67" for the board number.`);
+  const n = Number(m[2]);
+  return m[1] ? (await client.getTaskByLocalId(n)).id : n;
 }
 
 // ── Comment counts ──────────────────────────────────────────
@@ -173,6 +184,27 @@ export function formatTask(t: Task, commentCount?: number | null): string {
   if (t.secret_link) lines.push(`  Public link: ${t.secret_link}`);
   lines.push(`  Created: ${t.created_at}`);
   lines.push(`  Updated: ${t.updated_at}`);
+  return lines.join("\n");
+}
+
+export function formatWhoami(
+  org: Organization,
+  project: Pick<Project, "id" | "name"> | undefined,
+  author: { userId?: number; userEmail?: string },
+  profile: string,
+): string {
+  const commentAuthor =
+    author.userId !== undefined
+      ? `user ${author.userId}`
+      : author.userEmail ?? "anonymous (set BUGHERD_USER_ID or BUGHERD_USER_EMAIL to post as a person)";
+  const lines = [
+    `Organization: ${org.name} (id: ${org.id})`,
+    project
+      ? `Project: ${project.name} (id: ${project.id})`
+      : "Project: none pinned. Every project tool requires `project` (an ID or the exact name); list_projects shows them.",
+    `Comments post as: ${commentAuthor}`,
+  ];
+  if (profile !== DEFAULT_PROFILE) lines.push(`Profile: ${profile}`);
   return lines.join("\n");
 }
 

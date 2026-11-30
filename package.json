@@ -4,12 +4,15 @@
   "type": "module",
   "main": "dist/index.js",
   "bin": {
-    "bmcp": "dist/index.js",
-    "bugherd": "dist/cli.js"
+    "bugherd-mcp": "dist/index.js",
+    "bugherd": "dist/index.js"
   },
   "scripts": {
-    "build": "tsc --noEmit && bun build src/index.ts src/cli.ts src/shared.ts --target=bun --outdir dist",
-    "start": "bun dist/index.js"
+    "build": "tsc --noEmit && bun build src/index.ts src/shared.ts --target=bun --outdir dist",
+    "start": "bun dist/index.js",
+    "dev": "bun src/index.ts",
+    "cli": "bun src/index.ts",
+    "test": "bun test"
   },
   "keywords": ["bugherd", "mcp", "model-context-protocol"],
   "license": "PolyForm-Strict-1.0.0",

@@ -1,427 +1,287 @@
-#!/usr/bin/env node
+/**
+ * CLI mode: the same tools the MCP server exposes, callable from a shell.
+ *
+ *   bugherd-mcp list_tasks --status pending
+ *   bugherd-mcp add_comment "#42" "Fixed on staging." --is_private
+ *   bugherd-mcp tools               # every tool, one per line
+ *   bugherd-mcp help add_comment    # that tool's parameters
+ *
+ * Tools are handed in from index.ts (the registry both modes read), so a tool
+ * added for MCP is a CLI subcommand for free.
+ */
 
-import * as path from "node:path";
-import {
-  resolveConfig,
-  createClient,
-  resolveStatus,
-  countComments,
-  formatTask,
-  formatComment,
-  formatColumn,
-  formatAttachment,
-  formatBytes,
-  saveFile,
-} from "./shared.js";
+import { z } from "zod";
 
-const config = resolveConfig();
-const client = createClient(config);
+export type ToolResult = {
+  content: { type: "text"; text: string }[];
+  isError?: boolean;
+};
 
-// ── Arg parsing ─────────────────────────────────────────────
+export interface ToolEntry {
+  name: string;
+  description: string;
+  shape: z.ZodRawShape;
+  handler: (args: any) => ToolResult | Promise<ToolResult>;
+  /** Parameters that bare (non --flag) CLI arguments fill, in order, one argument each. */
+  positional?: string[];
+}
 
-const BOOLEAN_FLAGS = new Set(["private", "screenshot", "unassign"]);
-
-function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | true> } {
+/** `--key value`, `--key=value`, `--flag` (true), `--no-flag` (false). A key
+ * repeated becomes an array, so `--x a --x b` fills an array param. Bare
+ * arguments are returned separately. */
+export function parseArgv(argv: string[]): {
+  flags: Record<string, string[] | true | false>;
+  positional: string[];
+} {
+  const flags: Record<string, string[] | true | false> = {};
   const positional: string[] = [];
-  const flags: Record<string, string | true> = {};
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
+  const push = (key: string, value: string) => {
+    const prev = flags[key];
+    if (Array.isArray(prev)) prev.push(value);
+    else flags[key] = [value];
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
     if (!arg.startsWith("--")) {
       positional.push(arg);
       continue;
     }
-    const eq = arg.indexOf("=");
+    const body = arg.slice(2);
+    const eq = body.indexOf("=");
     if (eq !== -1) {
-      flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+      push(body.slice(0, eq), body.slice(eq + 1));
       continue;
     }
-    const name = arg.slice(2);
-    if (BOOLEAN_FLAGS.has(name)) {
-      flags[name] = true;
+    const next = argv[i + 1];
+    if (next === undefined || next.startsWith("--")) {
+      if (body.startsWith("no-")) flags[body.slice(3)] = false;
+      else flags[body] = true;
       continue;
     }
-    const value = args[i + 1];
-    if (value === undefined || value.startsWith("--")) {
-      console.error(`--${name} needs a value (--${name}=X or --${name} X).`);
-      process.exit(1);
-    }
-    flags[name] = value;
+    push(body, next);
     i++;
   }
-  return { positional, flags };
+  return { flags, positional };
 }
 
-function requireArg(positional: string[], index: number, name: string): string {
-  const val = positional[index];
-  if (!val) {
-    console.error(`Missing required argument: <${name}>`);
-    process.exit(1);
-  }
-  return val;
-}
+/**
+ * argv is all strings; the tool schemas are not. Offer the schema the
+ * plausible readings of the string and keep the first it accepts, so the
+ * field's own schema decides. Strings come first, so "#42" stays a string.
+ */
+export function coerce(schema: z.ZodTypeAny, raw: string[] | true | false): unknown {
+  const candidates: unknown[] = [];
 
-function parseTaskId(raw: string): { task_id?: number; local_task_id?: number } {
-  if (raw.startsWith("#")) {
-    return { local_task_id: Number(raw.slice(1)) };
-  }
-  return { task_id: Number(raw) };
-}
-
-// ── Commands ────────────────────────────────────────────────
-
-async function cmdProject() {
-  const project = await client.getProject();
-  const columnLabels = client.columnLabels;
-  const labelInfo = [];
-  if (columnLabels.pending) labelInfo.push(`Pending → "${columnLabels.pending}"`);
-  if (columnLabels.inProgress) labelInfo.push(`In Progress → "${columnLabels.inProgress}"`);
-  if (columnLabels.done) labelInfo.push(`Done → "${columnLabels.done}"`);
-
-  const lines = [
-    `Project: ${project.name} (id: ${project.id})`,
-    `URL: ${project.devurl}`,
-    `Active: ${project.is_active}`,
-    "",
-    "Columns:",
-    ...project.columns.map(c => `  ${formatColumn(c)}`),
-  ];
-  if (labelInfo.length) {
-    lines.push("", "Configured column labels:", ...labelInfo.map(l => `  ${l}`));
-  }
-  if (project.members.length) {
-    lines.push("", "Members:", ...project.members.map(m => `  ${m.display_name} (${m.email}, id: ${m.id})`));
-  }
-  if (project.guests.length) {
-    lines.push("", "Guests:", ...project.guests.map(g => `  ${g.display_name} (${g.email}, id: ${g.id})`));
-  }
-  console.log(lines.join("\n"));
-}
-
-async function cmdColumns() {
-  const columns = await client.listColumns();
-  if (!columns.length) {
-    console.log("No columns found.");
-    return;
-  }
-  console.log(columns.map(c => formatColumn(c)).join("\n"));
-}
-
-async function cmdTasks(flags: Record<string, string | true>) {
-  const params: Record<string, unknown> = {};
-  if (flags.status) params.status = resolveStatus(client, String(flags.status));
-  if (flags.priority) params.priority = String(flags.priority);
-  if (flags.tag) params.tag = String(flags.tag);
-  if (flags["assigned-to"]) params.assigned_to_id = Number(flags["assigned-to"]);
-  if (flags["external-id"]) params.external_id = String(flags["external-id"]);
-  if (flags["updated-since"]) params.updated_since = String(flags["updated-since"]);
-  if (flags["created-since"]) params.created_since = String(flags["created-since"]);
-  if (flags.page) params.page = Number(flags.page);
-
-  const { tasks, count } = await client.listTasks(params);
-  if (!tasks.length) {
-    console.log(`No tasks found (total: ${count}).`);
-    return;
-  }
-  const commentCounts = await countComments(client, tasks);
-  const page = params.page ? Number(params.page) : 1;
-  console.log(`Showing ${tasks.length} of ${count} tasks (page ${page}):\n`);
-  console.log(tasks.map(t => formatTask(t, commentCounts.get(t.id))).join("\n"));
-}
-
-async function cmdTask(positional: string[]) {
-  const raw = requireArg(positional, 0, "task-id");
-  const id = parseTaskId(raw);
-  const task = id.local_task_id
-    ? await client.getTaskByLocalId(id.local_task_id)
-    : await client.getTask(id.task_id!);
-  console.log(formatTask(task));
-}
-
-async function cmdCreate(positional: string[], flags: Record<string, string | true>) {
-  const description = requireArg(positional, 0, "description");
-  const params: Record<string, unknown> = { description };
-  if (flags.priority) params.priority = String(flags.priority);
-  if (flags.status) params.status = resolveStatus(client, String(flags.status));
-  if (flags["assign-email"]) params.assigned_to_email = String(flags["assign-email"]);
-  if (flags["assign-id"]) params.assigned_to_id = Number(flags["assign-id"]);
-  if (flags.requester) params.requester_email = String(flags.requester);
-  if (flags.tags) params.tag_names = String(flags.tags).split(",");
-  if (flags["external-id"]) params.external_id = String(flags["external-id"]);
-
-  const task = await client.createTask(params as Parameters<typeof client.createTask>[0]);
-  console.log(`Task created:\n${formatTask(task)}`);
-}
-
-async function cmdUpdate(positional: string[], flags: Record<string, string | true>) {
-  const raw = requireArg(positional, 0, "task-id");
-  const id = parseTaskId(raw);
-  let taskId: number;
-  if (id.local_task_id) {
-    const task = await client.getTaskByLocalId(id.local_task_id);
-    taskId = task.id;
+  if (typeof raw === "boolean") {
+    candidates.push(raw, String(raw));
+  } else if (raw.length > 1) {
+    candidates.push(raw);
+    const nums = raw.map(Number);
+    if (nums.every((n) => !Number.isNaN(n))) candidates.push(nums);
   } else {
-    taskId = id.task_id!;
-  }
-
-  const updates: Record<string, unknown> = {};
-  if (flags.description) updates.description = String(flags.description);
-  if (flags.priority) updates.priority = String(flags.priority);
-  if (flags["assign-email"]) updates.assigned_to_email = String(flags["assign-email"]);
-  if (flags["assign-id"]) updates.assigned_to_id = Number(flags["assign-id"]);
-  if (flags.unassign) updates.assigned_to_id = null;
-  if (flags.tags) updates.tag_names = String(flags.tags).split(",");
-  if (flags["external-id"]) updates.external_id = String(flags["external-id"]);
-  if (flags.site) updates.site = String(flags.site);
-  if (flags.url) updates.url = String(flags.url);
-
-  const task = await client.updateTask(taskId, updates);
-  console.log(`Task updated:\n${formatTask(task)}`);
-}
-
-async function cmdMove(positional: string[]) {
-  const raw = requireArg(positional, 0, "task-id");
-  const column = requireArg(positional, 1, "column");
-  const id = parseTaskId(raw);
-  let taskId: number;
-  if (id.local_task_id) {
-    const task = await client.getTaskByLocalId(id.local_task_id);
-    taskId = task.id;
-  } else {
-    taskId = id.task_id!;
-  }
-
-  const targetStatus = resolveStatus(client, column);
-  const task = await client.updateTask(taskId, { status: targetStatus });
-  console.log(`Task #${task.local_task_id} moved to "${task.status}":\n${formatTask(task)}`);
-}
-
-async function cmdComments(positional: string[]) {
-  const raw = requireArg(positional, 0, "task-id");
-  const id = parseTaskId(raw);
-  let taskId: number;
-  if (id.local_task_id) {
-    const task = await client.getTaskByLocalId(id.local_task_id);
-    taskId = task.id;
-  } else {
-    taskId = id.task_id!;
-  }
-
-  const comments = await client.listComments(taskId);
-  if (!comments.length) {
-    console.log("No comments on this task.");
-    return;
-  }
-  console.log(comments.map(c => formatComment(c)).join("\n"));
-}
-
-async function cmdComment(positional: string[], flags: Record<string, string | true>) {
-  const raw = requireArg(positional, 0, "task-id");
-  const text = requireArg(positional, 1, "text");
-  const id = parseTaskId(raw);
-  let taskId: number;
-  if (id.local_task_id) {
-    const task = await client.getTaskByLocalId(id.local_task_id);
-    taskId = task.id;
-  } else {
-    taskId = id.task_id!;
-  }
-
-  const opts: { user_id?: number; email?: string; is_private?: boolean } = {};
-  if (flags["user-id"] !== undefined) {
-    const userId = Number(flags["user-id"]);
-    if (!Number.isInteger(userId)) {
-      console.error(`--user-id must be a number, got "${flags["user-id"]}".`);
-      process.exit(1);
+    const one = raw[0]!;
+    candidates.push(one);
+    if (one.includes(",")) candidates.push(one.split(",").map((s) => s.trim()).filter(Boolean));
+    candidates.push([one]);
+    const n = Number(one);
+    if (one.trim() !== "" && !Number.isNaN(n)) candidates.push(n, [n]);
+    if (one === "true") candidates.push(true);
+    if (one === "false") candidates.push(false);
+    if (one === "null") candidates.push(null);
+    if (/^\s*[[{]/.test(one)) {
+      try {
+        candidates.push(JSON.parse(one));
+      } catch {
+        // not JSON; the other readings still apply
+      }
     }
-    opts.user_id = userId;
   }
-  if (flags.email) opts.email = String(flags.email);
-  if (flags.private === true) opts.is_private = true;
 
-  const comment = await client.addComment(taskId, text, opts);
-  console.log(`Comment added:\n${formatComment(comment)}`);
+  for (const c of candidates) {
+    const r = schema.safeParse(c);
+    if (r.success) return r.data;
+  }
+  // Nothing fit: hand back the raw form so the top-level parse reports the
+  // field's own error.
+  return typeof raw === "boolean" ? raw : raw.length > 1 ? raw : raw[0];
 }
 
-async function cmdAttachments(positional: string[]) {
-  const raw = requireArg(positional, 0, "task-id");
-  const id = parseTaskId(raw);
-  let taskId: number;
-  if (id.local_task_id) {
-    const task = await client.getTaskByLocalId(id.local_task_id);
-    taskId = task.id;
-  } else {
-    taskId = id.task_id!;
-  }
-
-  const attachments = await client.listAttachments(taskId);
-  if (!attachments.length) {
-    console.log("No attachments on this task.");
-    return;
-  }
-  console.log(attachments.map(a => formatAttachment(a)).join("\n"));
-}
-
-async function cmdDownload(positional: string[], flags: Record<string, string | true>) {
-  const raw = requireArg(positional, 0, "task-id");
-  const id = parseTaskId(raw);
-  let taskId: number;
-  if (id.local_task_id) {
-    const task = await client.getTaskByLocalId(id.local_task_id);
-    taskId = task.id;
-  } else {
-    taskId = id.task_id!;
-  }
-
-  const screenshot = flags.screenshot === true;
-  const attachmentId = flags["attachment-id"] ? Number(flags["attachment-id"]) : undefined;
-  const fileName = flags["file-name"] ? String(flags["file-name"]) : undefined;
-  const saveTo = flags["save-to"] ? String(flags["save-to"]) : undefined;
-
-  if (!screenshot && attachmentId === undefined && !fileName) {
-    console.error("Provide --attachment-id, --file-name, or --screenshot.");
-    process.exit(1);
-  }
-
-  const { name, contentType, bytes, source } = screenshot
-    ? await client.downloadScreenshot(taskId).then(r => ({
-        name: path.basename(new URL(r.url).pathname),
-        contentType: r.contentType,
-        bytes: r.bytes,
-        source: `screenshot of task ${taskId}`,
-      }))
-    : await client.downloadAttachment(taskId, { attachmentId, fileName }).then(r => ({
-        name: r.attachment.file_name,
-        contentType: r.contentType,
-        bytes: r.bytes,
-        source: `${r.attachment.file_name} (id: ${r.attachment.id})`,
-      }));
-
-  const savedPath = saveFile(bytes, name, saveTo);
-  console.log(`${source} — ${contentType}, ${formatBytes(bytes.length)}`);
-  console.log(`Saved to: ${savedPath}`);
-}
-
-async function cmdAttach(positional: string[]) {
-  const raw = requireArg(positional, 0, "task-id");
-  const fileName = requireArg(positional, 1, "file-name");
-  const rawSource = requireArg(positional, 2, "url-or-path");
-  const source = /^https?:\/\//i.test(rawSource) ? rawSource : path.resolve(rawSource);
-  const id = parseTaskId(raw);
-  let taskId: number;
-  if (id.local_task_id) {
-    const task = await client.getTaskByLocalId(id.local_task_id);
-    taskId = task.id;
-  } else {
-    taskId = id.task_id!;
-  }
-
-  const attachment = await client.addAttachment(taskId, fileName, source);
-  console.log(`Attachment added:\n${formatAttachment(attachment)}`);
-}
-
-async function cmdDetach(positional: string[]) {
-  const raw = requireArg(positional, 0, "task-id");
-  const attachmentIdStr = requireArg(positional, 1, "attachment-id");
-  const id = parseTaskId(raw);
-  let taskId: number;
-  if (id.local_task_id) {
-    const task = await client.getTaskByLocalId(id.local_task_id);
-    taskId = task.id;
-  } else {
-    taskId = id.task_id!;
-  }
-
-  await client.deleteAttachment(taskId, Number(attachmentIdStr));
-  console.log(`Attachment ${attachmentIdStr} deleted.`);
-}
-
-async function cmdMembers() {
-  const members = await client.listMembers();
-  if (!members.length) {
-    console.log("No members found.");
-    return;
-  }
-  console.log(members.map(m => `${m.display_name} (${m.email}, id: ${m.id})`).join("\n"));
-}
-
-async function cmdGuests() {
-  const guests = await client.listGuests();
-  if (!guests.length) {
-    console.log("No guests found.");
-    return;
-  }
-  console.log(guests.map(g => `${g.display_name} (${g.email}, id: ${g.id})`).join("\n"));
-}
-
-// ── Help ────────────────────────────────────────────────────
-
-function usage(): never {
-  console.error(`bugherd — CLI for the BugHerd API
-
-Usage: bugherd <command> [args] [flags]
-
-Commands:
-  project                          Show project details
-  columns                          List columns/statuses
-  tasks [--status=X] [--priority=X] [--tag=X] [--page=N]
-                                   List tasks (filters optional)
-  task <id>                        Show a single task (use #N for local ID)
-  create <description> [--priority=X] [--status=X] [--tags=a,b]
-                                   Create a task
-  update <id> [--description=X] [--priority=X] [--tags=a,b]
-                                   Update a task
-  move <id> <column>               Move a task to a column
-  comments <id>                    List comments on a task
-  comment <id> <text> [--private] [--user-id=N | --email=X]
-                                   Add a comment (default author: BUGHERD_USER_ID / BUGHERD_USER_EMAIL)
-  attachments <id>                 List attachments on a task
-  download <id> [--attachment-id=N | --file-name=X | --screenshot]
-                                   Download an attachment or screenshot
-  attach <id> <file-name> <url-or-path>
-                                   Add an attachment from a public URL or a local file
-  detach <id> <attachment-id>      Delete an attachment
-  members                          List team members
-  guests                           List guests/clients
-
-Task IDs accept global numeric IDs or #N for local task numbers.
-Configuration: BUGHERD_API_KEY, BUGHERD_PROJECT_ID, optional BUGHERD_USER_ID /
-BUGHERD_USER_EMAIL (env or ~/.config/bugherd-mcp/).
-`);
-  process.exit(2);
-}
-
-// ── Main ────────────────────────────────────────────────────
-
-async function main(): Promise<void> {
-  const args = process.argv.slice(2);
-  if (!args.length || args[0] === "--help" || args[0] === "-h") usage();
-
-  const command = args[0]!;
-  const { positional, flags } = parseFlags(args.slice(1));
-
-  switch (command) {
-    case "project":   await cmdProject(); break;
-    case "columns":   await cmdColumns(); break;
-    case "tasks":     await cmdTasks(flags); break;
-    case "task":      await cmdTask(positional); break;
-    case "create":    await cmdCreate(positional, flags); break;
-    case "update":    await cmdUpdate(positional, flags); break;
-    case "move":      await cmdMove(positional); break;
-    case "comments":  await cmdComments(positional); break;
-    case "comment":   await cmdComment(positional, flags); break;
-    case "attachments": await cmdAttachments(positional); break;
-    case "download":  await cmdDownload(positional, flags); break;
-    case "attach":    await cmdAttach(positional); break;
-    case "detach":    await cmdDetach(positional); break;
-    case "members":   await cmdMembers(); break;
-    case "guests":    await cmdGuests(); break;
+/** Best-effort one-word type for --help, tolerant of zod version differences. */
+function typeName(schema: z.ZodTypeAny): string {
+  const def: any = (schema as any).def ?? (schema as any)._def;
+  const kind: string | undefined = def?.type ?? def?.typeName;
+  switch (kind) {
+    case "optional":
+    case "default":
+    case "nullable":
+      return typeName(def.innerType ?? def.type);
+    case "enum":
+    case "ZodEnum": {
+      const values = def.entries ? Object.values(def.entries) : (def.values ?? []);
+      return values.length ? values.join("|") : "enum";
+    }
+    case "array":
+    case "ZodArray":
+      return `${typeName(def.element ?? def.type)}[] (repeat the flag or comma-separate)`;
+    case "union":
+      return (def.options ?? []).map((o: z.ZodTypeAny) => typeName(o)).join("|");
     default:
-      console.error(`Unknown command: ${command}`);
-      usage();
+      return typeof kind === "string" ? kind.replace(/^Zod/, "").toLowerCase() : "value";
   }
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+function isOptional(schema: z.ZodTypeAny): boolean {
+  return schema.safeParse(undefined).success;
+}
+
+function toolHelp(tool: ToolEntry): string {
+  const bare = (tool.positional ?? []).map((p) => `<${p}>`).join(" ");
+  const lines = [`bugherd-mcp ${tool.name}${bare ? ` ${bare}` : ""} [--param value]`, ``, `  ${tool.description}`, ``];
+  const entries = Object.entries(tool.shape);
+  if (entries.length === 0) {
+    lines.push(`  (no parameters)`);
+  } else {
+    lines.push(`Parameters:`);
+    const required = entries.filter(([, s]) => !isOptional(s as z.ZodTypeAny));
+    const optional = entries.filter(([, s]) => isOptional(s as z.ZodTypeAny));
+    for (const [name, s] of [...required, ...optional]) {
+      const schema = s as z.ZodTypeAny;
+      const flag = `  --${name} <${typeName(schema)}>`;
+      const tags = [isOptional(schema) ? "optional" : "required", schema.description].filter(Boolean).join(" — ");
+      lines.push(flag.length < 46 ? `${flag.padEnd(46)}${tags}` : `${flag}\n${" ".repeat(46)}${tags}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function usage(tools: Map<string, ToolEntry>): string {
+  return [
+    `bugherd-mcp: BugHerd tasks, comments and attachments, as an MCP server and as a CLI.`,
+    `Runs as an MCP server with no arguments, and as a CLI otherwise. \`bugherd\` is the same program.`,
+    ``,
+    `Usage:`,
+    `  bugherd-mcp                              run as an MCP server on stdio (no args)`,
+    `  bugherd-mcp <tool> [args] [--param value] call one tool and print the result`,
+    `  bugherd-mcp tools [filter]               list the ${tools.size} tools (optionally filtered)`,
+    `  bugherd-mcp help <tool>                  show a tool's parameters`,
+    ``,
+    `A task ID is the global ID (30000001) or "#67" for the board's local number.`,
+    `Without BUGHERD_PROJECT_ID set, every project tool needs --project (an ID or the exact name).`,
+    ``,
+    `Examples:`,
+    `  bugherd-mcp whoami`,
+    `  bugherd-mcp list_projects`,
+    `  bugherd-mcp list_tasks --project "Northwind site" --status pending`,
+    `  bugherd-mcp get_task "#42" --project 12345`,
+    `  bugherd-mcp move_task "#42" "In Progress" --project 12345`,
+    `  bugherd-mcp add_comment "#42" "Fixed on staging." --project 12345 --is_private`,
+    `  BUGHERD_PROJECT_ID=12345 bugherd-mcp get_attachment "#40" --screenshot`,
+    ``,
+    `The API key comes from BUGHERD_API_KEY or ~/.config/bugherd-mcp/api-key, same as the server.`,
+    `With several profiles (api-key-<name>), every tool takes --account <name>,`,
+    `unless BUGHERD_PROFILE=<name> picks one.`,
+  ].join("\n");
+}
+
+/** Run one CLI invocation. Returns the process exit code. */
+export async function runCli(argv: string[], tools: Map<string, ToolEntry>): Promise<number> {
+  const [command, ...rest] = argv;
+
+  if (!command || command === "--help" || command === "-h" || command === "help") {
+    const target = command === "help" ? rest[0] : undefined;
+    if (target) {
+      const tool = tools.get(target);
+      if (!tool) {
+        console.error(`Unknown tool "${target}". Run \`bugherd-mcp tools\` to list them.`);
+        return 1;
+      }
+      console.log(toolHelp(tool));
+      return 0;
+    }
+    console.log(usage(tools));
+    return 0;
+  }
+
+  if (command === "tools" || command === "list") {
+    const filter = rest[0]?.toLowerCase();
+    const width = Math.max(...[...tools.keys()].map((n) => n.length)) + 2;
+    let shown = 0;
+    for (const tool of tools.values()) {
+      const haystack = `${tool.name} ${tool.description}`.toLowerCase();
+      if (filter && !haystack.includes(filter)) continue;
+      console.log(`${tool.name.padEnd(width)}${tool.description.split(". ")[0]}`);
+      shown++;
+    }
+    if (shown === 0) console.error(`No tools match "${rest[0]}".`);
+    return shown === 0 ? 1 : 0;
+  }
+
+  const tool = tools.get(command);
+  if (!tool) {
+    console.error(`Unknown tool "${command}". Run \`bugherd-mcp tools\` to list them.`);
+    return 1;
+  }
+
+  const parsedArgv = parseArgv(rest);
+  const positional = parsedArgv.positional;
+  // --save-to and --save_to both name save_to.
+  const flags: Record<string, string[] | true | false> = {};
+  for (const [key, value] of Object.entries(parsedArgv.flags)) {
+    flags[key in tool.shape ? key : key.replace(/-/g, "_")] = value;
+  }
+
+  if (flags.help === true || flags.h === true) {
+    console.log(toolHelp(tool));
+    return 0;
+  }
+
+  const slots = tool.positional ?? [];
+  if (positional.length > slots.length) {
+    const extra = positional[slots.length];
+    console.error(
+      slots.length
+        ? `Unexpected argument "${extra}". ${tool.name} takes ${slots.map((s) => `<${s}>`).join(" ")} and --name value parameters; quote an argument that has spaces.`
+        : `Unexpected argument "${extra}". ${tool.name} takes --name value parameters; run \`bugherd-mcp help ${tool.name}\`.`,
+    );
+    return 1;
+  }
+  for (const [i, value] of positional.entries()) {
+    const name = slots[i]!;
+    if (flags[name] !== undefined) {
+      console.error(`Give ${name} either as an argument or as --${name}, not both.`);
+      return 1;
+    }
+    flags[name] = [value];
+  }
+
+  const args: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(flags)) {
+    const field = tool.shape[key] as z.ZodTypeAny | undefined;
+    if (!field) {
+      console.error(`Unknown parameter "--${key}" for ${tool.name}. Run \`bugherd-mcp help ${tool.name}\`.`);
+      return 1;
+    }
+    args[key] = coerce(field, value);
+  }
+
+  const parsed = z.object(tool.shape).safeParse(args);
+  if (!parsed.success) {
+    console.error(`Invalid arguments for ${tool.name}:`);
+    for (const issue of parsed.error.issues) {
+      const where = issue.path.length ? `--${issue.path.join(".")}` : "(arguments)";
+      console.error(`  ${where}: ${issue.message}`);
+    }
+    console.error(`\nRun \`bugherd-mcp help ${tool.name}\` for the full parameter list.`);
+    return 1;
+  }
+
+  const result = await tool.handler(parsed.data);
+  const text = result.content.map((c) => c.text).join("\n");
+  if (result.isError) {
+    console.error(text);
+    return 1;
+  }
+  console.log(text);
+  return 0;
+}
